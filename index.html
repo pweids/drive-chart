@@ -125,7 +125,7 @@ table.ts{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 .minisplit{display:inline-flex;height:6px;width:40px;border-radius:3px;overflow:hidden;background:var(--line)}
 .minisplit i{display:block;height:100%}
 .badge{font-family:var(--display);font-weight:600;font-size:13px;letter-spacing:.05em;padding:1px 6px;border-radius:5px;border:1px solid currentColor;white-space:nowrap;background:transparent}
-.b-td{color:var(--td)}.b-fg{color:var(--fg)}.b-to{color:var(--to)}.b-punt,.b-end{color:var(--punt)}.b-miss{color:var(--miss)}
+.b-td,.b-dtd{color:var(--td)}.b-fg{color:var(--fg)}.b-to{color:var(--to)}.b-punt,.b-end{color:var(--punt)}.b-miss{color:var(--miss)}
 .b-live{color:var(--accent)}
 .drive.cur{border-color:var(--muted)}
 .plays{border-top:1px solid var(--line);background:var(--surface-2)}
@@ -291,11 +291,12 @@ function driveBox(ps){
 }
 function cat(s){
   s = String(s || "").toLowerCase();
-  if (/td|touchdown/.test(s)) return "td";
-  if (/miss|blocked fg|no good/.test(s)) return "miss";
+  // Check turnovers and kicks before "touchdown": "Fumble Return TD" is the defense's score.
+  if (/int|fumble|downs|safety/.test(s)) return "to";
+  if (/miss|blocked f|no good/.test(s)) return "miss";
   if (/fg|field goal/.test(s)) return "fg";
   if (/punt/.test(s)) return "punt";
-  if (/int|fumble|downs|safety/.test(s)) return "to";
+  if (/td|touchdown/.test(s)) return "td";
   return "end";
 }
 
@@ -395,10 +396,11 @@ function terminalResult(p){
   if (!p) return null;
   const t = p.typeText.toLowerCase();
   if (/field goal/.test(t)) return fgGood(p) ? ["Field Goal", "FG"] : ["Missed FG", "MISSED FG"];
+  const retTD = /touchdown/.test(t) || (p.scoring && /touchdown/i.test(p.text));
+  if (/interception/.test(t)) return retTD ? ["Interception Return TD", "INT TD"] : ["Interception", "INT"];
+  if (/fumble recovery \(opponent\)|fumble return/.test(t)) return retTD ? ["Fumble Return TD", "FUMBLE TD"] : ["Fumble", "FUMBLE"];
   if (/punt/.test(t)) return ["Punt", "PUNT"];
-  if (/touchdown/.test(t) || (p.scoring && /touchdown/i.test(p.text))) return ["Touchdown", "TD"];
-  if (/interception/.test(t)) return ["Interception", "INT"];
-  if (/fumble recovery \(opponent\)|fumble return/.test(t)) return ["Fumble", "FUMBLE"];
+  if (retTD) return ["Touchdown", "TD"];
   if (/safety/.test(t)) return ["Safety", "SAFETY"];
   if (p.down === 4 && isOffense(p.kind) && p.dist != null && p.yards < p.dist && !p.scoring) return ["Downs", "DOWNS"];
   return null;
@@ -435,11 +437,18 @@ function buildView(g, n){
     const firsts = ds.reduce((a, d) => a + driveBox(d.plays).firsts, 0);
     const done = ds.filter(d => d.done);
     const count = k => done.filter(d => d.cat === k).length;
+    // A drive that ended in a turnover or kick returned for a TD is a score for the other team.
+    const defScore = d => d.done && d.cat !== "td" && /touchdown|\btd\b/i.test(d.label + " " + (d.result || ""));
+    const dtd = drives.filter(d => d.side !== side && defScore(d)).length;
+    const scr = off.filter(p => /scrambles/i.test(p.text));
+    const sum = a => a.reduce((t, p) => t + p.yards, 0);
+    const rushYds = sum(runs) + sum(scr);                       // scrambles count as rushing, as in the box score
+    const passNet = sum(pass.filter(p => !scr.includes(p)));    // completions minus sack yards
     const sacks = off.filter(p => /sack/i.test(p.typeText));
     // Red zone trip: the drive snapped a play at the opponent's 20 or closer (own yard line 80+).
     const rz = ds.filter(d => d.plays.some(p => (isOffense(p.kind) || p.kind === "penalty" || /field goal/i.test(p.typeText)) && (ownYardLine(p) ?? 0) >= 80));
     const rzTD = rz.filter(d => d.cat === "td").length;
-    return { sacks: sacks.length, sackYds: sacks.reduce((a,p)=>a+p.yards,0), rz: rz.length, rzTD, drives: ds.length, td: count("td"), fg: count("fg"), punt: count("punt"), to: count("to"), miss: count("miss"),
+    return { dtd, rushYds, passNet, sacks: sacks.length, sackYds: sacks.reduce((a,p)=>a+p.yards,0), rz: rz.length, rzTD, drives: ds.length, td: count("td"), fg: count("fg"), punt: count("punt"), to: count("to"), miss: count("miss"),
       runs: runs.length, runYds: runs.reduce((a,p)=>a+p.yards,0), drop: pass.length, passYds: pass.reduce((a,p)=>a+p.yards,0),
       succ, graded: graded.length, third: third.length, conv,
       ypp: off.length ? off.reduce((a,p)=>a+p.yards,0) / off.length : null, boom: off.filter(explosive).length, series, firsts };
@@ -794,7 +803,7 @@ function bodyHTML(g, v){
   const sit = v.situation;
   const A = v.away, H = v.home;
   const splitBar = t => { const tot = t.runs + t.drop; return tot ? `<div class="split"><i style="width:${100*t.runs/tot}%;background:var(--run)"></i><i style="width:${100*t.drop/tot}%;background:var(--pass)"></i></div>` : ""; };
-  const res = t => [["td","TD"],["fg","FG"],["punt","P"],["to","TO"],["miss","X"]].filter(([k]) => t[k]).map(([k,l]) => `<span class="badge b-${k}">${t[k]} ${l}</span>`).join("") || "–";
+  const res = t => [["td","TD"],["dtd","DEF TD"],["fg","FG"],["punt","P"],["to","TO"],["miss","X"]].filter(([k]) => t[k]).map(([k,l]) => `<span class="badge b-${k}">${t[k]} ${l}</span>`).join("") || "–";
   const row = (label, f) => `<tr><td>${label}</td><td>${f(A)}</td><td>${f(H)}</td></tr>`;
   const stats = `<section class="card">
     <div class="sechead"><h2>Team totals</h2><span class="label">as of cursor</span></div>
@@ -803,6 +812,8 @@ function bodyHTML(g, v){
       <tbody>
         ${row("Drives", t => t.drives)}
         ${row("Results", t => `<div class="res-row">${res(t)}</div>`)}
+        ${row("Rush yds", t => t.rushYds)}
+        ${row("Pass yds (net)", t => t.passNet)}
         ${row("Run / pass", t => `${t.runs} / ${t.drop}${splitBar(t)}`)}
         ${row("Yds per rush", t => avg(t.runYds, t.runs))}
         ${row("Yds per dropback", t => avg(t.passYds, t.drop))}
